@@ -239,11 +239,15 @@ export async function refreshPontoLive(env, state) {
     const cursor = others.length ? Number(prev.cursor || 0) % others.length : 0;
     const batch = duty.concat(others.slice(cursor), others.slice(0, cursor)).slice(0, LIVE_BUDGET);
     const people = {}, seen = new Set();
-    let error = "", limited = false;
+    let error = "", limited = false, hidden = 0;
     for (const id of batch) {
       let voice;
       try { voice = await voiceStateOf(env, id); }
-      catch (failure) { error = failure.discordCode === 50001 || failure.discordCode === 50013 ? "o bot não consegue ver os canais de voz" : publicMessage(failure); break; }
+      catch (failure) {
+        // Sem acesso ao canal em que ESSA pessoa está: pula só ela e segue com as outras.
+        if (failure.discordCode === 50001 || failure.discordCode === 50013) { hidden++; people[id] = { ch: "", at: nowIso, nick: nick[id] || "", hidden: true }; seen.add(id); continue; }
+        error = publicMessage(failure); break;
+      }
       if (voice.limited) { limited = true; break; }
       people[id] = { ch: voice.ch, at: nowIso, nick: nick[id] || "" }; seen.add(id);
       if (voice.last) { limited = true; break; }
@@ -257,7 +261,8 @@ export async function refreshPontoLive(env, state) {
     }
     if (!members) error = error || "não foi possível ler os membros do servidor (Server Members Intent)";
     const othersSeen = Math.max(0, seen.size - duty.filter((id) => seen.has(id)).length);
-    const stats = { rota: rota.length, checked: seen.size, inVoice: Object.values(people).filter((p) => p.ch).length, voiceChannels: Object.values(channels).filter((c) => c.type === 2).length, limited };
+    const stats = { rota: rota.length, checked: seen.size, inVoice: Object.values(people).filter((p) => p.ch).length, voiceChannels: Object.values(channels).filter((c) => c.type === 2).length, limited, hidden };
+    if (hidden && !error) error = hidden + (hidden === 1 ? " integrante está" : " integrantes estão") + " em canais de voz que o bot não enxerga (dê Ver canal ao ROTA Portal nesses canais)";
     const live = { at: nowIso, cursor: others.length ? (cursor + othersSeen) % others.length : 0, people, channels, stats, error };
     await db(env, "rota_discord_settings?id=eq.1", "PATCH", { ponto_live: live }, "return=minimal");
     return { ...stats, error };
