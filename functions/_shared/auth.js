@@ -55,6 +55,8 @@ export async function requireAccount(request, env) {
     const blocked = await supabase(env, "/rest/v1/rota_blacklist?select=id&is_active=eq.true&or=(" + keys.join(",") + ")&limit=1", { method: "GET" }).catch(() => []);
     if (Array.isArray(blocked) && blocked.length) throw Object.assign(new Error("Você está na Blacklist da ROTA: o acesso ao portal está bloqueado."), { status: 403 });
   }
+  // Hora do último login de verdade (renovar a sessão não conta): vale como confirmação de quem entra pelo Discord.
+  members[0].signed_in_at = user.last_sign_in_at || null;
   return members[0];
 }
 
@@ -71,7 +73,7 @@ export async function requireStaff(request, env) {
   await touchPresence(env, member);
   const rank = ficha.rank;
   const permissions = [...new Set(tags.flatMap((tag) => tag.permissions).concat(direct))];
-  return { id: member.user_id, role: member.role, name: member.display_name || "", mustSetPassword: member.must_set_password !== false, loginId: member.login_id || "", discordUsername: member.discord_id ? member.discord_username || "Discord" : "", rosterId: member.roster_id, rank, level: rankLevel(rank), permissions, tags, direct };
+  return { id: member.user_id, role: member.role, name: member.display_name || "", mustSetPassword: member.must_set_password !== false, loginId: member.login_id || "", discordUsername: member.discord_id ? member.discord_username || "Discord" : "", signedInAt: member.signed_in_at, rosterId: member.roster_id, rank, level: rankLevel(rank), permissions, tags, direct };
 }
 
 // Presença do policial (lista "No balcão" da recepção): grava no máximo a cada 30 s.

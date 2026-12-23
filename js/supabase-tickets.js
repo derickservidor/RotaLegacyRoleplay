@@ -29,17 +29,42 @@
   }
   function saveSession(session) {
     current = session;
-    try { sessionStorage.removeItem(SESSION_KEY); localStorage.removeItem(SESSION_KEY); } catch (_) {}
     if (session) {
       var raw = JSON.stringify(session);
       try {
-        if (remembering()) { localStorage.setItem(SESSION_KEY, raw); touchLastUse(); }
-        else sessionStorage.setItem(SESSION_KEY, raw);
+        // Grava antes de limpar o outro lugar: as outras abas não podem ver a sessão "sumir" no meio da troca.
+        if (remembering()) { localStorage.setItem(SESSION_KEY, raw); touchLastUse(); sessionStorage.removeItem(SESSION_KEY); }
+        else { sessionStorage.setItem(SESSION_KEY, raw); localStorage.removeItem(SESSION_KEY); }
       } catch (_) {}
     } else {
-      try { localStorage.removeItem(REMEMBER_KEY); localStorage.removeItem(LAST_USE_KEY); } catch (_) {}
+      try { sessionStorage.removeItem(SESSION_KEY); localStorage.removeItem(SESSION_KEY); localStorage.removeItem(REMEMBER_KEY); localStorage.removeItem(LAST_USE_KEY); } catch (_) {}
     }
   }
+  // Várias abas usam a mesma sessão. Cada renovação gasta o código anterior, então a aba que renova avisa as outras
+  // e, antes de renovar, cada aba confere se outra já fez isso. Sem isso, a segunda aba derrubava o login de todas.
+  var channel = null;
+  try { channel = new BroadcastChannel("rota-sessao"); } catch (_) {}
+  function sameUser(a, b) { return !!(a && b && a.user && b.user && a.user.id && a.user.id === b.user.id); }
+  if (channel) channel.onmessage = function (event) {
+    var m = event.data || {};
+    if (m.type === "renovada" && current && current.refresh_token && current.refresh_token === m.used && sameUser(current, m.session)) saveSession(m.session);
+  };
+  function adoptStored() {
+    if (!remembering()) return false;
+    var stored = null;
+    try { stored = JSON.parse(localStorage.getItem(SESSION_KEY) || "null"); } catch (_) {}
+    if (!stored || !stored.access_token || !current || stored.access_token === current.access_token || !sameUser(stored, current) || !(stored.expires_at > Date.now() + 60000)) return false;
+    current = stored;
+    return true;
+  }
+  // Saiu em outra aba: sai nesta também.
+  window.addEventListener("storage", function (event) {
+    if (event.key !== SESSION_KEY || event.newValue || !officerToken()) return;
+    var own = null; try { own = sessionStorage.getItem(SESSION_KEY) || localStorage.getItem(SESSION_KEY); } catch (_) {}
+    if (own) return;
+    current = null; profile = null; passwordPending = false; loginIdPending = false;
+    try { window.dispatchEvent(new Event("rota:signed-out")); } catch (_) {}
+  });
   // Revoga a sessão do policial no Supabase (o refresh_token deixa de valer) antes de limpar o navegador.
   // Avisa o portal que a pessoa saiu: some da lista de online na hora (em vez de esperar 2 minutos).
   function presenceOff(token) {
@@ -201,14 +226,29 @@
     session.user.user_metadata.role = rows[0].role || "policial";
     return true;
   }
-  async function refreshSession() {
+  var refreshing = null;
+  function refreshSession() {
+    if (!refreshing) {
+      var locks = navigator.locks && navigator.locks.request;
+      refreshing = Promise.resolve(locks ? navigator.locks.request("rota-sessao", renewSession) : renewSession())
+        .finally(function () { refreshing = null; });
+    }
+    return refreshing;
+  }
+  async function renewSession() {
     if (!current || !current.refresh_token) return null;
+    if (adoptStored()) return current;
+    if (current.expires_at > Date.now() + 60000) return current; // outra aba renovou e avisou enquanto esta esperava
+    var used = current.refresh_token;
     var res = await fetch(url + "/auth/v1/token?grant_type=refresh_token", {
-      method: "POST", headers: apiHeaders(), body: JSON.stringify({ refresh_token: current.refresh_token })
+      method: "POST", headers: apiHeaders(), body: JSON.stringify({ refresh_token: used })
     });
-    var body = await responseData(res);
-    current = { access_token: body.access_token, refresh_token: body.refresh_token, expires_at: Date.now() + (Number(body.expires_in) || 3600) * 1000, user: body.user };
-    saveSession(current);
+    var body;
+    try { body = await responseData(res); }
+    catch (error) { if (adoptStored()) return current; throw error; }
+    if (!current || current.refresh_token !== used) return current; // saiu (ou trocou de conta) durante a renovação
+    saveSession({ access_token: body.access_token, refresh_token: body.refresh_token, expires_at: Date.now() + (Number(body.expires_in) || 3600) * 1000, user: Object.assign({}, body.user, { user_metadata: Object.assign({}, body.user && body.user.user_metadata, current.user && current.user.user_metadata) }) });
+    if (channel) try { channel.postMessage({ type: "renovada", used: used, session: current }); } catch (_) {}
     return current;
   }
   async function validSession() {
