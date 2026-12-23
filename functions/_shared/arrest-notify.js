@@ -15,7 +15,7 @@ export async function handleArrestNotify(request, env) {
   if (encoder.encode(bodyText).byteLength > MAX_BODY_BYTES) return json(413, { error: "Registro muito grande." });
 
   const webhook = String(env.DISCORD_WEBHOOK_URL || "");
-  if (!webhook) return json(503, { error: "Integração do Discord ainda não configurada na hospedagem." });
+  if (!webhook) return json(200, { ok: false, skipped: true }); // o webhook é opcional: sem ele, a prisão só fica no portal
   let webhookUrl;
   try { webhookUrl = new URL(webhook); } catch (_) { return json(500, { error: "URL do webhook inválida." }); }
   if (webhookUrl.protocol !== "https:" || !["discord.com", "discordapp.com"].includes(webhookUrl.hostname)) {

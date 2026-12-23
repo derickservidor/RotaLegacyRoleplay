@@ -109,7 +109,7 @@ async function officerLogin(env, input, request) {
     }
   }
   await recordAttempt(env, keys, "login", !!session);
-  if (!session) throw fail(401, loginId ? "ID ou senha incorretos. Se esqueceu a senha, peça a troca de token." : "Nome ou senha incorretos.");
+  if (!session) throw fail(401, loginId ? "ID ou senha incorretos. Quem é do servidor da ROTA no Discord entra pelo botão Entrar com Discord, sem senha. Se a sua conta tem senha e você esqueceu, peça a troca de token." : "Nome ou senha incorretos.");
   const members = await db(env, "police_users?select=user_id,display_name,normalized_name,role,enabled,suspended_until,suspension_reason,must_set_password,login_id&user_id=eq." + encodeURIComponent(session.user.id) + "&enabled=eq.true", "GET");
   if (!Array.isArray(members) || !members.length) throw fail(403, "Esta conta não está autorizada. Peça aprovação à administração.");
   assertNotSuspended(members[0]);

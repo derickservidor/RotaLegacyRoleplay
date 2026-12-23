@@ -41,20 +41,20 @@ export async function handleRoster(request, env) {
     try { input = JSON.parse(text || "{}"); } catch (_) { return json(400, { error: "Dados inválidos." }); }
     if (!input || typeof input !== "object" || Array.isArray(input)) return json(400, { error: "Dados inválidos." });
     const qra = clean(input.qra, 40), fullName = clean(input.fullName, 100), rank = clean(input.rank, 60), passport = clean(input.passport, 40), admittedOn = clean(input.admittedOn, 10), birthDate = clean(input.birthDate, 10), status = input.status === "Inativo" ? "Inativo" : input.status === "Ativo" ? "Ativo" : "", id = clean(input.id, 36);
-    if (qra.length < 2 || fullName.length < 3 || rank.length < 2 || !passport || !validDate(admittedOn) || !validDate(birthDate) || !status) return json(400, { error: "Preencha QRA, nome, patente, passaporte, datas e situação." });
+    if (qra.length < 2 || fullName.length < 3 || rank.length < 2 || !passport || !validDate(admittedOn) || (birthDate && !validDate(birthDate)) || !status) return json(400, { error: "Preencha QRA, nome, patente, passaporte, data de admissão e situação." });
     if (id && !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id)) return json(400, { error: "Identificador de efetivo inválido." });
     const photoPath = clean(input.photoPath, 64);
     let existing = null;
     if (id) {
-      const prior = await supabase(env, "/rest/v1/rota_roster?select=id,photo_path,rank,qra&id=eq." + encodeURIComponent(id) + "&limit=1", { method: "GET" });
+      const prior = await supabase(env, "/rest/v1/rota_roster?select=id,photo_path,rank,qra,passport,status&id=eq." + encodeURIComponent(id) + "&limit=1", { method: "GET" });
       if (!Array.isArray(prior) || !prior.length) return json(404, { error: "Integrante não encontrado." });
       existing = prior[0];
     }
     if (!RANKS.includes(rank)) return json(400, { error: "Escolha uma patente da lista." });
     const rankChanged = existing ? existing.rank !== rank : rank !== "Recruta";
-    if (existing && rankChanged) {
-      const owner = await supabase(env, "/rest/v1/police_users?select=discord_id&roster_id=eq." + encodeURIComponent(existing.id) + "&discord_id=not.is.null&limit=1", { method: "GET" }).catch(() => []);
-      if (Array.isArray(owner) && owner.length) return json(409, { error: "Esta conta é gerenciada pelo Discord: a patente segue o cargo no servidor. Mude o cargo lá." });
+    if (existing && (rankChanged || existing.status !== status || existing.qra !== qra || existing.passport !== passport)) {
+      const owner = await supabase(env, "/rest/v1/police_users?select=discord_id&roster_id=eq." + encodeURIComponent(existing.id) + "&discord_id=not.is.null&discord_left_at=is.null&removed_at=is.null&limit=1", { method: "GET" }).catch(() => []);
+      if (Array.isArray(owner) && owner.length) return json(409, { error: "Esta ficha segue o Discord: nome, ID, patente e situação vêm do apelido e dos cargos no servidor da ROTA. Mude lá." });
     }
     if (rankChanged && staff.role !== "admin") {
       if (!staff.permissions.includes("patentes.promover")) return json(403, { error: existing ? "Mudar a patente exige o poder de promover e rebaixar." : "Cadastrar com patente exige o poder de promover e rebaixar." });
@@ -64,7 +64,7 @@ export async function handleRoster(request, env) {
     if (existing && staff.role !== "admin" && !outranks(staff, rankLevel(existing.rank))) return json(403, { error: "Você só pode editar a ficha de quem está abaixo de você." });
     const chosenPhoto = photoPath || (existing && existing.photo_path) || "";
     if (chosenPhoto && !validPhotoPath(chosenPhoto)) return json(400, { error: "A foto enviada não é válida." });
-    const payload = { qra, full_name: fullName, rank, passport, admitted_on: admittedOn, birth_date: birthDate, status, photo_path: chosenPhoto, photo_url: chosenPhoto ? photoUrl(env, chosenPhoto) : "", updated_at: new Date().toISOString() };
+    const payload = { qra, full_name: fullName, rank, passport, admitted_on: admittedOn, birth_date: birthDate || null, status, photo_path: chosenPhoto, photo_url: chosenPhoto ? photoUrl(env, chosenPhoto) : "", updated_at: new Date().toISOString() };
     const endpoint = id ? "/rest/v1/rota_roster?id=eq." + encodeURIComponent(id) : "/rest/v1/rota_roster";
     const rows = await supabase(env, endpoint, { method: id ? "PATCH" : "POST", headers: { Prefer: "return=representation" }, body: JSON.stringify(payload) });
     if (!Array.isArray(rows) || !rows.length) throw fail(500, "O efetivo não foi salvo.");

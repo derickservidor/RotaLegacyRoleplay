@@ -109,8 +109,8 @@ async function join(request, env, input) {
   if (!Number.isInteger(age) || age < 1 || age > 99) throw fail(400, "Informe a sua idade real.");
   if (age < 15) throw fail(403, "A idade mínima para ter conta no portal é 15 anos.");
   if (await activeBlacklist(env, passport)) throw fail(403, BLACKLIST_MESSAGE);
-  const owner = await db(env, "police_users?select=user_id&login_id=eq." + encodeURIComponent(passport) + "&removed_at=is.null&limit=1", "GET");
-  if (owner.length && (!account || owner[0].user_id !== account.user_id)) throw fail(409, "Este ID já tem conta ativa no portal. Entre com o seu ID e a sua senha, ou peça a troca de token.");
+  const owner = await db(env, "police_users?select=user_id,discord_id&login_id=eq." + encodeURIComponent(passport) + "&removed_at=is.null&limit=1", "GET");
+  if (owner.length && (!account || owner[0].user_id !== account.user_id)) throw fail(409, owner[0].discord_id ? "Este ID já tem conta no portal, ligada ao Discord. Não precisa de fila: clique em Área policial e em Entrar com Discord." : "Este ID já tem conta ativa no portal. Entre com o seu ID e a sua senha, ou peça a troca de token.");
   if (!account) {
     const existing = await db(env, "police_users?select=user_id&normalized_name=eq." + encodeURIComponent(normalized) + "&limit=1", "GET");
     if (existing.length) throw fail(409, "Já existe uma conta com este nome. Entre com o seu token ou peça a troca de token.");
@@ -276,6 +276,11 @@ async function decide(env, actor, input) {
     // Dar patente: poder de promover e só até uma patente abaixo da sua (validado aqui, não só na tela).
     rank = clean(input.rank, 40);
     if (!RANKS.includes(rank)) throw fail(400, "Escolha a patente.");
+    // Conta do Discord: a patente vem do cargo no servidor; dada aqui, a próxima sincronização desfaria.
+    if (row.user_id) {
+      const linked = await db(env, "police_users?select=discord_id&user_id=eq." + encodeURIComponent(row.user_id) + "&discord_id=not.is.null&discord_left_at=is.null&limit=1", "GET");
+      if (linked.length) throw fail(409, "Esta conta segue o Discord: dê o cargo de patente no servidor da ROTA e ela vira integrante sozinha. Aqui, aprove como visitante ou recuse.");
+    }
     if (!grantableRanks(actor).includes(rank)) throw fail(403, actor.role !== "admin" && !actor.permissions.includes("patentes.promover") ? "Dar patente exige o poder de promover e rebaixar. Aprove como visitante ou chame um superior." : "Você só pode dar patentes abaixo da sua.");
     const qra = clean(input.qra, 40), fullName = clean(input.fullName, 100), birthDate = clean(input.birthDate, 10);
     if (qra.length < 2) throw fail(400, "Informe o QRA do novo integrante.");

@@ -41,6 +41,8 @@ export async function requireAccount(request, env) {
   const cfg = configuration(env), token = match[1];
   const userResponse = await fetch(cfg.url + "/auth/v1/user", { headers: { apikey: cfg.publicKey, Authorization: "Bearer " + token } });
   const user = await userResponse.json().catch(() => ({}));
+  // Serviço de login fora do ar ou ocupado não é sessão vencida: não derruba o login de ninguém.
+  if (userResponse.status >= 500 || userResponse.status === 429) throw Object.assign(new Error("O serviço de login está ocupado. Tente de novo em instantes."), { status: 503 });
   if (!userResponse.ok || !user.id) throw Object.assign(new Error("Sessão inválida ou expirada."), { status: 401 });
   const members = await supabase(env, "/rest/v1/police_users?select=user_id,display_name,normalized_name,role,enabled,roster_id,suspended_until,suspension_reason,last_seen_at,must_set_password,login_id,removed_at,login_email,discord_id,discord_username&user_id=eq." + encodeURIComponent(user.id) + "&enabled=eq.true&limit=1", { method: "GET" });
   if (!Array.isArray(members) || !members.length) throw Object.assign(new Error("Esta conta não está autorizada para acessar este recurso."), { status: 403 });

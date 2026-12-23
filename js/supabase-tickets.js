@@ -133,15 +133,26 @@
   // Perfil do policial: tags, permissões e ficha do efetivo. Sem perfil, nenhuma permissão extra.
   async function loadProfile() {
     if (!officerToken()) { profile = null; return null; }
-    try { profile = await functionCall("my-profile", {}, true); }
+    try { profile = await functionCall("my-profile", {}, true); profileTries = 0; }
     catch (error) {
-      // Conta suspensa no meio da sessão: sai e leva o motivo para a tela de login.
-      if (/suspensa/i.test(error.message || "")) { signOut(); try { sessionStorage.setItem("rota-suspensao", error.message); } catch (_) {} throw error; }
-      // Sessão derrubada (troca de token, desativação) ou conta removida: sai do aparelho.
-      if (/Sessão inválida|expirada|não está autorizada/i.test(error.message || "")) { signOut(); throw error; }
-      profile = { permissions: [], tags: [], roster: null, areas: [] };
+      // Conta suspensa, desativada, removida ou na Blacklist no meio da sessão: sai e leva o motivo para a tela de login.
+      if (error.status === 403) { try { sessionStorage.setItem("rota-suspensao", error.message); } catch (_) {} signOut(); throw error; }
+      // Sessão derrubada (troca de token): sai do aparelho. Se só não deu para renovar agora, tenta de novo.
+      if (error.status === 401 && !(current && current.expires_at < Date.now())) { signOut(); throw error; }
+      // Falha passageira (internet ou servidor): fica com o perfil que já tinha e tenta de novo sozinho.
+      if (!profile) profile = { permissions: [], tags: [], roster: null, areas: [], partial: true };
+      retryProfile();
     }
     return profile;
+  }
+  var profileTimer = null, profileTries = 0;
+  function retryProfile() {
+    if (profileTimer) return;
+    profileTimer = setTimeout(function () {
+      profileTimer = null;
+      if (!officerToken()) return;
+      loadProfile().then(function (result) { if (result && !result.partial && !profileTimer) try { window.dispatchEvent(new Event("rota:profile")); } catch (_) {} }).catch(function () {});
+    }, Math.min(60000, 3000 * Math.pow(2, profileTries++)));
   }
   function can(permission) {
     return isAdmin() || !!(profile && Array.isArray(profile.permissions) && profile.permissions.indexOf(permission) !== -1);
@@ -251,7 +262,10 @@
     if (channel) try { channel.postMessage({ type: "renovada", used: used, session: current }); } catch (_) {}
     return current;
   }
+  var problem = "";
+  function restoreProblem() { return problem; }
   async function validSession() {
+    problem = "";
     if (adminToken) {
       try {
         var result = await functionCall("admin-session", {}, true);
@@ -264,16 +278,23 @@
       sessionStorage.removeItem(ADMIN_KEY);
     }
     if (!isConfigured() || !current || current.access_token === "admin") return false;
-    try {
-      if (current.expires_at && current.expires_at < Date.now() + 60000) await refreshSession();
-      var ok = await policeMembership(current);
-      if (!ok) saveSession(null);
-      else { await loadProfile(); touchLastUse(); }
-      return ok;
-    } catch (error) {
-      if (error && (error.status === 400 || error.status === 401 || error.status === 403)) saveSession(null);
-      return false;
+    // Internet ou servidor falhando não é motivo para pedir login: tenta mais duas vezes antes de desistir.
+    for (var attempt = 0; attempt < 3; attempt++) {
+      if (attempt) await new Promise(function (resolve) { setTimeout(resolve, 1500 * attempt); });
+      if (!current) return false;
+      try {
+        if (current.expires_at && current.expires_at < Date.now() + 60000) await refreshSession();
+        var ok = await policeMembership(current);
+        if (!ok) saveSession(null);
+        else { await loadProfile(); touchLastUse(); }
+        return ok;
+      } catch (error) {
+        if (!current) return false;
+        if (error && (error.status === 400 || error.status === 401 || error.status === 403)) { saveSession(null); return false; }
+      }
     }
+    problem = "Não consegui confirmar o seu login agora. Você continua conectado neste aparelho: recarregue a página em instantes.";
+    return false;
   }
   // Volta do login pelo Discord: troca o código de uso único pela sessão (fica lembrada no aparelho).
   async function discordHandoff(code) {
@@ -316,7 +337,11 @@
     if (profile) { profile.mustSetLoginId = false; profile.loginId = String(loginId).trim(); }
   }
   // Sinal de vida para a lista Equipe (online / visto por último).
-  function heartbeat() { if (officerToken()) functionCall("heartbeat", {}, true).catch(function () {}); }
+  function heartbeat() {
+    if (!officerToken()) return;
+    // Conta suspensa, desativada ou sessão derrubada: o perfil confirma e sai do portal com o motivo.
+    functionCall("heartbeat", {}, true).catch(function (error) { if (error && (error.status === 401 || error.status === 403)) loadProfile().catch(function () {}); });
+  }
   function myLoginId() { return profile && profile.loginId ? profile.loginId : ""; }
   async function setPassword(password) {
     var result = await functionCall("set-password", { password: String(password || "") }, true);
@@ -493,6 +518,7 @@
     if (!can("blacklist.gerenciar")) throw new Error("Sua conta não pode alterar a blacklist.");
     var optimized = await optimizeBlacklistPhoto(file), form = new FormData();
     form.append("photo", optimized);
+    if (!isAdmin()) await freshToken();
     var headers = authHeaders();
     var response = await fetch("/api/blacklist-photo", { method: "POST", headers: headers, body: form });
     var body = await response.json().catch(function () { return {}; });
@@ -508,10 +534,8 @@
   async function uploadArrestPhoto(file) {
     if (!current || (!isAdmin() && !current.access_token)) throw new Error("Entre como policial para anexar as fotos do registro.");
     var optimized = await optimizeBlacklistPhoto(file), form = new FormData(); form.append("photo", optimized);
-    var headers = {};
-    if (isAdmin() && adminToken) headers["x-rota-admin-session"] = adminToken;
-    else if (current.access_token) headers.Authorization = "Bearer " + current.access_token;
-    var response = await fetch("/api/arrest-photo", { method: "POST", headers: headers, body: form });
+    if (!isAdmin()) await freshToken();
+    var response = await fetch("/api/arrest-photo", { method: "POST", headers: authHeaders(), body: form });
     var body = await response.json().catch(function () { return {}; });
     if (!response.ok) throw new Error(messageFrom(body, "Falha ao enviar a foto da apreensão."));
     return body;
@@ -541,6 +565,7 @@
     if (!can("efetivo.gerenciar")) throw new Error("Sua conta não pode alterar o efetivo.");
     var optimized = await optimizeBlacklistPhoto(file), form = new FormData();
     form.append("photo", optimized);
+    if (!isAdmin()) await freshToken();
     var response = await fetch("/api/roster-photo", { method: "POST", headers: authHeaders(), body: form });
     var body = await response.json().catch(function () { return {}; });
     if (!response.ok) throw new Error(messageFrom(body, "Falha ao enviar a foto."));
@@ -575,6 +600,7 @@
     profile: function () { return profile; },
     loadProfile: loadProfile,
     restore: validSession,
+    restoreProblem: restoreProblem,
     signIn: signIn,
     adminLogin: adminLogin,
     requestTokenReset: requestTokenReset,
