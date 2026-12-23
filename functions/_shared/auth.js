@@ -41,6 +41,8 @@ export async function requireAccount(request, env) {
   const cfg = configuration(env), token = match[1];
   const userResponse = await fetch(cfg.url + "/auth/v1/user", { headers: { apikey: cfg.publicKey, Authorization: "Bearer " + token } });
   const user = await userResponse.json().catch(() => ({}));
+  // Serviço de login fora do ar ou ocupado não é sessão vencida: não derruba o login de ninguém.
+  if (userResponse.status >= 500 || userResponse.status === 429) throw Object.assign(new Error("O serviço de login está ocupado. Tente de novo em instantes."), { status: 503 });
   if (!userResponse.ok || !user.id) throw Object.assign(new Error("Sessão inválida ou expirada."), { status: 401 });
   const members = await supabase(env, "/rest/v1/police_users?select=user_id,display_name,normalized_name,role,enabled,roster_id,suspended_until,suspension_reason,last_seen_at,must_set_password,login_id,removed_at,login_email,discord_id,discord_username&user_id=eq." + encodeURIComponent(user.id) + "&enabled=eq.true&limit=1", { method: "GET" });
   if (!Array.isArray(members) || !members.length) throw Object.assign(new Error("Esta conta não está autorizada para acessar este recurso."), { status: 403 });
@@ -55,6 +57,8 @@ export async function requireAccount(request, env) {
     const blocked = await supabase(env, "/rest/v1/rota_blacklist?select=id&is_active=eq.true&or=(" + keys.join(",") + ")&limit=1", { method: "GET" }).catch(() => []);
     if (Array.isArray(blocked) && blocked.length) throw Object.assign(new Error("Você está na Blacklist da ROTA: o acesso ao portal está bloqueado."), { status: 403 });
   }
+  // Hora do último login de verdade (renovar a sessão não conta): vale como confirmação de quem entra pelo Discord.
+  members[0].signed_in_at = user.last_sign_in_at || null;
   return members[0];
 }
 
@@ -71,7 +75,7 @@ export async function requireStaff(request, env) {
   await touchPresence(env, member);
   const rank = ficha.rank;
   const permissions = [...new Set(tags.flatMap((tag) => tag.permissions).concat(direct))];
-  return { id: member.user_id, role: member.role, name: member.display_name || "", mustSetPassword: member.must_set_password !== false, loginId: member.login_id || "", discordUsername: member.discord_id ? member.discord_username || "Discord" : "", rosterId: member.roster_id, rank, level: rankLevel(rank), permissions, tags, direct };
+  return { id: member.user_id, role: member.role, name: member.display_name || "", mustSetPassword: member.must_set_password !== false, loginId: member.login_id || "", discordUsername: member.discord_id ? member.discord_username || "Discord" : "", signedInAt: member.signed_in_at, rosterId: member.roster_id, rank, level: rankLevel(rank), permissions, tags, direct };
 }
 
 // Presença do policial (lista "No balcão" da recepção): grava no máximo a cada 30 s.

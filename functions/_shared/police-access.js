@@ -109,7 +109,7 @@ async function officerLogin(env, input, request) {
     }
   }
   await recordAttempt(env, keys, "login", !!session);
-  if (!session) throw fail(401, loginId ? "ID ou senha incorretos. Se esqueceu a senha, peça a troca de token." : "Nome ou senha incorretos.");
+  if (!session) throw fail(401, loginId ? "ID ou senha incorretos. Quem é do servidor da ROTA no Discord entra pelo botão Entrar com Discord, sem senha. Se a sua conta tem senha e você esqueceu, peça a troca de token." : "Nome ou senha incorretos.");
   const members = await db(env, "police_users?select=user_id,display_name,normalized_name,role,enabled,suspended_until,suspension_reason,must_set_password,login_id&user_id=eq." + encodeURIComponent(session.user.id) + "&enabled=eq.true", "GET");
   if (!Array.isArray(members) || !members.length) throw fail(403, "Esta conta não está autorizada. Peça aprovação à administração.");
   assertNotSuspended(members[0]);
@@ -343,7 +343,7 @@ async function myProfile(env, actor) {
     const rows = await db(env, "rota_roster?select=id,qra,full_name,rank,passport,status,photo_url&id=eq." + encodeURIComponent(actor.rosterId) + "&limit=1", "GET").catch(() => []);
     if (Array.isArray(rows) && rows.length) roster = { id: rows[0].id, qra: rows[0].qra, fullName: rows[0].full_name, rank: rows[0].rank, passport: rows[0].passport, status: rows[0].status, photoUrl: rows[0].photo_url || "" };
   }
-  return { identity: (await identitiesByIds(env, [actor.id]))[actor.id] || null, discordUsername: actor.discordUsername || "", role: actor.role, mustSetPassword: actor.mustSetPassword, mustSetLoginId: !actor.loginId, loginId: actor.loginId, name: actor.name, permissions: actor.permissions, direct: actor.direct, tags: actor.tags.map((t) => ({ id: t.id, name: t.name })), roster, rank: actor.rank || "Recruta", level: actor.level, areas: allowedAreas(actor, rules) };
+  return { identity: (await identitiesByIds(env, [actor.id]))[actor.id] || null, discordUsername: actor.discordUsername || "", signedInAt: actor.signedInAt || null, role: actor.role, mustSetPassword: actor.mustSetPassword, mustSetLoginId: !actor.loginId, loginId: actor.loginId, name: actor.name, permissions: actor.permissions, direct: actor.direct, tags: actor.tags.map((t) => ({ id: t.id, name: t.name })), roster, rank: actor.rank || "Recruta", level: actor.level, areas: allowedAreas(actor, rules) };
 }
 
 // Quem edita ou apaga uma tag precisa estar acima de todos que a usam.

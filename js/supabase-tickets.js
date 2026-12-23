@@ -29,17 +29,42 @@
   }
   function saveSession(session) {
     current = session;
-    try { sessionStorage.removeItem(SESSION_KEY); localStorage.removeItem(SESSION_KEY); } catch (_) {}
     if (session) {
       var raw = JSON.stringify(session);
       try {
-        if (remembering()) { localStorage.setItem(SESSION_KEY, raw); touchLastUse(); }
-        else sessionStorage.setItem(SESSION_KEY, raw);
+        // Grava antes de limpar o outro lugar: as outras abas não podem ver a sessão "sumir" no meio da troca.
+        if (remembering()) { localStorage.setItem(SESSION_KEY, raw); touchLastUse(); sessionStorage.removeItem(SESSION_KEY); }
+        else { sessionStorage.setItem(SESSION_KEY, raw); localStorage.removeItem(SESSION_KEY); }
       } catch (_) {}
     } else {
-      try { localStorage.removeItem(REMEMBER_KEY); localStorage.removeItem(LAST_USE_KEY); } catch (_) {}
+      try { sessionStorage.removeItem(SESSION_KEY); localStorage.removeItem(SESSION_KEY); localStorage.removeItem(REMEMBER_KEY); localStorage.removeItem(LAST_USE_KEY); } catch (_) {}
     }
   }
+  // Várias abas usam a mesma sessão. Cada renovação gasta o código anterior, então a aba que renova avisa as outras
+  // e, antes de renovar, cada aba confere se outra já fez isso. Sem isso, a segunda aba derrubava o login de todas.
+  var channel = null;
+  try { channel = new BroadcastChannel("rota-sessao"); } catch (_) {}
+  function sameUser(a, b) { return !!(a && b && a.user && b.user && a.user.id && a.user.id === b.user.id); }
+  if (channel) channel.onmessage = function (event) {
+    var m = event.data || {};
+    if (m.type === "renovada" && current && current.refresh_token && current.refresh_token === m.used && sameUser(current, m.session)) saveSession(m.session);
+  };
+  function adoptStored() {
+    if (!remembering()) return false;
+    var stored = null;
+    try { stored = JSON.parse(localStorage.getItem(SESSION_KEY) || "null"); } catch (_) {}
+    if (!stored || !stored.access_token || !current || stored.access_token === current.access_token || !sameUser(stored, current) || !(stored.expires_at > Date.now() + 60000)) return false;
+    current = stored;
+    return true;
+  }
+  // Saiu em outra aba: sai nesta também.
+  window.addEventListener("storage", function (event) {
+    if (event.key !== SESSION_KEY || event.newValue || !officerToken()) return;
+    var own = null; try { own = sessionStorage.getItem(SESSION_KEY) || localStorage.getItem(SESSION_KEY); } catch (_) {}
+    if (own) return;
+    current = null; profile = null; passwordPending = false; loginIdPending = false;
+    try { window.dispatchEvent(new Event("rota:signed-out")); } catch (_) {}
+  });
   // Revoga a sessão do policial no Supabase (o refresh_token deixa de valer) antes de limpar o navegador.
   // Avisa o portal que a pessoa saiu: some da lista de online na hora (em vez de esperar 2 minutos).
   function presenceOff(token) {
@@ -108,15 +133,26 @@
   // Perfil do policial: tags, permissões e ficha do efetivo. Sem perfil, nenhuma permissão extra.
   async function loadProfile() {
     if (!officerToken()) { profile = null; return null; }
-    try { profile = await functionCall("my-profile", {}, true); }
+    try { profile = await functionCall("my-profile", {}, true); profileTries = 0; }
     catch (error) {
-      // Conta suspensa no meio da sessão: sai e leva o motivo para a tela de login.
-      if (/suspensa/i.test(error.message || "")) { signOut(); try { sessionStorage.setItem("rota-suspensao", error.message); } catch (_) {} throw error; }
-      // Sessão derrubada (troca de token, desativação) ou conta removida: sai do aparelho.
-      if (/Sessão inválida|expirada|não está autorizada/i.test(error.message || "")) { signOut(); throw error; }
-      profile = { permissions: [], tags: [], roster: null, areas: [] };
+      // Conta suspensa, desativada, removida ou na Blacklist no meio da sessão: sai e leva o motivo para a tela de login.
+      if (error.status === 403) { try { sessionStorage.setItem("rota-suspensao", error.message); } catch (_) {} signOut(); throw error; }
+      // Sessão derrubada (troca de token): sai do aparelho. Se só não deu para renovar agora, tenta de novo.
+      if (error.status === 401 && !(current && current.expires_at < Date.now())) { signOut(); throw error; }
+      // Falha passageira (internet ou servidor): fica com o perfil que já tinha e tenta de novo sozinho.
+      if (!profile) profile = { permissions: [], tags: [], roster: null, areas: [], partial: true };
+      retryProfile();
     }
     return profile;
+  }
+  var profileTimer = null, profileTries = 0;
+  function retryProfile() {
+    if (profileTimer) return;
+    profileTimer = setTimeout(function () {
+      profileTimer = null;
+      if (!officerToken()) return;
+      loadProfile().then(function (result) { if (result && !result.partial && !profileTimer) try { window.dispatchEvent(new Event("rota:profile")); } catch (_) {} }).catch(function () {});
+    }, Math.min(60000, 3000 * Math.pow(2, profileTries++)));
   }
   function can(permission) {
     return isAdmin() || !!(profile && Array.isArray(profile.permissions) && profile.permissions.indexOf(permission) !== -1);
@@ -201,17 +237,35 @@
     session.user.user_metadata.role = rows[0].role || "policial";
     return true;
   }
-  async function refreshSession() {
+  var refreshing = null;
+  function refreshSession() {
+    if (!refreshing) {
+      var locks = navigator.locks && navigator.locks.request;
+      refreshing = Promise.resolve(locks ? navigator.locks.request("rota-sessao", renewSession) : renewSession())
+        .finally(function () { refreshing = null; });
+    }
+    return refreshing;
+  }
+  async function renewSession() {
     if (!current || !current.refresh_token) return null;
+    if (adoptStored()) return current;
+    if (current.expires_at > Date.now() + 60000) return current; // outra aba renovou e avisou enquanto esta esperava
+    var used = current.refresh_token;
     var res = await fetch(url + "/auth/v1/token?grant_type=refresh_token", {
-      method: "POST", headers: apiHeaders(), body: JSON.stringify({ refresh_token: current.refresh_token })
+      method: "POST", headers: apiHeaders(), body: JSON.stringify({ refresh_token: used })
     });
-    var body = await responseData(res);
-    current = { access_token: body.access_token, refresh_token: body.refresh_token, expires_at: Date.now() + (Number(body.expires_in) || 3600) * 1000, user: body.user };
-    saveSession(current);
+    var body;
+    try { body = await responseData(res); }
+    catch (error) { if (adoptStored()) return current; throw error; }
+    if (!current || current.refresh_token !== used) return current; // saiu (ou trocou de conta) durante a renovação
+    saveSession({ access_token: body.access_token, refresh_token: body.refresh_token, expires_at: Date.now() + (Number(body.expires_in) || 3600) * 1000, user: Object.assign({}, body.user, { user_metadata: Object.assign({}, body.user && body.user.user_metadata, current.user && current.user.user_metadata) }) });
+    if (channel) try { channel.postMessage({ type: "renovada", used: used, session: current }); } catch (_) {}
     return current;
   }
+  var problem = "";
+  function restoreProblem() { return problem; }
   async function validSession() {
+    problem = "";
     if (adminToken) {
       try {
         var result = await functionCall("admin-session", {}, true);
@@ -224,16 +278,23 @@
       sessionStorage.removeItem(ADMIN_KEY);
     }
     if (!isConfigured() || !current || current.access_token === "admin") return false;
-    try {
-      if (current.expires_at && current.expires_at < Date.now() + 60000) await refreshSession();
-      var ok = await policeMembership(current);
-      if (!ok) saveSession(null);
-      else { await loadProfile(); touchLastUse(); }
-      return ok;
-    } catch (error) {
-      if (error && (error.status === 400 || error.status === 401 || error.status === 403)) saveSession(null);
-      return false;
+    // Internet ou servidor falhando não é motivo para pedir login: tenta mais duas vezes antes de desistir.
+    for (var attempt = 0; attempt < 3; attempt++) {
+      if (attempt) await new Promise(function (resolve) { setTimeout(resolve, 1500 * attempt); });
+      if (!current) return false;
+      try {
+        if (current.expires_at && current.expires_at < Date.now() + 60000) await refreshSession();
+        var ok = await policeMembership(current);
+        if (!ok) saveSession(null);
+        else { await loadProfile(); touchLastUse(); }
+        return ok;
+      } catch (error) {
+        if (!current) return false;
+        if (error && (error.status === 400 || error.status === 401 || error.status === 403)) { saveSession(null); return false; }
+      }
     }
+    problem = "Não consegui confirmar o seu login agora. Você continua conectado neste aparelho: recarregue a página em instantes.";
+    return false;
   }
   // Volta do login pelo Discord: troca o código de uso único pela sessão (fica lembrada no aparelho).
   async function discordHandoff(code) {
@@ -276,7 +337,11 @@
     if (profile) { profile.mustSetLoginId = false; profile.loginId = String(loginId).trim(); }
   }
   // Sinal de vida para a lista Equipe (online / visto por último).
-  function heartbeat() { if (officerToken()) functionCall("heartbeat", {}, true).catch(function () {}); }
+  function heartbeat() {
+    if (!officerToken()) return;
+    // Conta suspensa, desativada ou sessão derrubada: o perfil confirma e sai do portal com o motivo.
+    functionCall("heartbeat", {}, true).catch(function (error) { if (error && (error.status === 401 || error.status === 403)) loadProfile().catch(function () {}); });
+  }
   function myLoginId() { return profile && profile.loginId ? profile.loginId : ""; }
   async function setPassword(password) {
     var result = await functionCall("set-password", { password: String(password || "") }, true);
@@ -453,6 +518,7 @@
     if (!can("blacklist.gerenciar")) throw new Error("Sua conta não pode alterar a blacklist.");
     var optimized = await optimizeBlacklistPhoto(file), form = new FormData();
     form.append("photo", optimized);
+    if (!isAdmin()) await freshToken();
     var headers = authHeaders();
     var response = await fetch("/api/blacklist-photo", { method: "POST", headers: headers, body: form });
     var body = await response.json().catch(function () { return {}; });
@@ -468,10 +534,8 @@
   async function uploadArrestPhoto(file) {
     if (!current || (!isAdmin() && !current.access_token)) throw new Error("Entre como policial para anexar as fotos do registro.");
     var optimized = await optimizeBlacklistPhoto(file), form = new FormData(); form.append("photo", optimized);
-    var headers = {};
-    if (isAdmin() && adminToken) headers["x-rota-admin-session"] = adminToken;
-    else if (current.access_token) headers.Authorization = "Bearer " + current.access_token;
-    var response = await fetch("/api/arrest-photo", { method: "POST", headers: headers, body: form });
+    if (!isAdmin()) await freshToken();
+    var response = await fetch("/api/arrest-photo", { method: "POST", headers: authHeaders(), body: form });
     var body = await response.json().catch(function () { return {}; });
     if (!response.ok) throw new Error(messageFrom(body, "Falha ao enviar a foto da apreensão."));
     return body;
@@ -501,6 +565,7 @@
     if (!can("efetivo.gerenciar")) throw new Error("Sua conta não pode alterar o efetivo.");
     var optimized = await optimizeBlacklistPhoto(file), form = new FormData();
     form.append("photo", optimized);
+    if (!isAdmin()) await freshToken();
     var response = await fetch("/api/roster-photo", { method: "POST", headers: authHeaders(), body: form });
     var body = await response.json().catch(function () { return {}; });
     if (!response.ok) throw new Error(messageFrom(body, "Falha ao enviar a foto."));
@@ -535,6 +600,7 @@
     profile: function () { return profile; },
     loadProfile: loadProfile,
     restore: validSession,
+    restoreProblem: restoreProblem,
     signIn: signIn,
     adminLogin: adminLogin,
     requestTokenReset: requestTokenReset,

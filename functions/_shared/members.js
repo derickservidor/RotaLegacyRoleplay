@@ -8,6 +8,7 @@ import { callSupabase, db, normalizeName, revokeSessions } from "./police-access
 import { stripMappedRoles } from "./discord.js";
 
 const encoder = new TextEncoder();
+const DISCORD_REAUTH_MINUTES = 30;
 const LOCK_MINUTES = 15, MAX_FAILURES = 5, MAX_FAILURES_PER_IP = 25;
 // Nome e sobrenome do personagem (mesma regra da recepção).
 export const NAME_RE = /^[A-Za-zÀ-ÖØ-öø-ÿ][A-Za-zÀ-ÖØ-öø-ÿ'-]+ [A-Za-zÀ-ÖØ-öø-ÿ][A-Za-zÀ-ÖØ-öø-ÿ'-]+$/;
@@ -69,6 +70,7 @@ function adminCredentialsOk(env, user, password) {
   return expectedUser.length > 0 && clean(user, 60).toLowerCase() === expectedUser.toLowerCase() && difference === 0;
 }
 // Confere de novo quem está fazendo a ação: integrante informa o próprio ID e a senha; o administrador, usuário e senha.
+// Conta ligada ao Discord não tem senha: vale o ID e ter entrado pelo Discord nos últimos 30 minutos.
 export async function verifyActor(env, request, actor, input, action) {
   if (actor.role === "admin") {
     const keys = await assertNotLocked(env, request, "reauth", "admin");
@@ -84,6 +86,16 @@ export async function verifyActor(env, request, actor, input, action) {
   const me = rows[0] || {};
   if (!me.login_id) throw fail(409, "Registre o seu ID no servidor antes de fazer esta ação.");
   const keys = await assertNotLocked(env, request, "reauth", me.login_id);
+  if (actor.discordUsername && !String(input.authPassword || "")) {
+    if (cleanLoginId(input.authLoginId) !== me.login_id) {
+      await recordAttempt(env, keys, "reauth", false);
+      await audit(env, { action, result: "negada", reason: "ID do responsável não confere.", actor_login_id: me.login_id, actor_name: me.display_name || actor.name || "" });
+      throw fail(401, "O ID informado não é o seu. Nada foi alterado.");
+    }
+    const signedIn = actor.signedInAt ? new Date(actor.signedInAt).getTime() : 0;
+    if (!(Date.now() - signedIn < DISCORD_REAUTH_MINUTES * 60000)) throw fail(401, "Para confirmar que é você, saia do portal, entre de novo com o Discord e repita a ação em até " + DISCORD_REAUTH_MINUTES + " minutos. Nada foi alterado.");
+    return { loginId: me.login_id, name: me.display_name || actor.name || "Integrante" };
+  }
   let ok = cleanLoginId(input.authLoginId) === me.login_id && String(input.authPassword || "").length >= 8;
   if (ok) {
     try {
@@ -197,7 +209,9 @@ export async function removeMember(env, request, actor, input) {
   if (target.roster_id) await db(env, "rota_roster?id=eq." + encodeURIComponent(target.roster_id), "PATCH", { status: "Inativo", updated_at: now }, "return=minimal").catch(() => {});
   await db(env, "rota_user_tags?user_id=eq." + encodeURIComponent(target.user_id), "DELETE", undefined, "return=minimal").catch(() => {});
   await db(env, "rota_user_permissions?user_id=eq." + encodeURIComponent(target.user_id), "DELETE", undefined, "return=minimal").catch(() => {});
-  if (target.discord_id) await stripMappedRoles(env, target.discord_id).catch(() => {});
+  // Cargos tirados no Discord: a conta removida solta o Discord. Se o comando readmitir a pessoa (cargo de patente de novo),
+  // ela ganha conta nova. Se o bot não conseguiu tirar os cargos, o vínculo fica e a pessoa continua bloqueada.
+  if (target.discord_id && await stripMappedRoles(env, target.discord_id).catch(() => false)) await db(env, "police_users?user_id=eq." + encodeURIComponent(target.user_id), "PATCH", { discord_id: null }, "return=minimal").catch(() => {});
   await audit(env, { action: "remover", result: "concluida", target_user: target.user_id, target_login_id: target.login_id || "", target_name: target.display_name || "", reason: REMOVAL_KINDS[kind] + ": " + reason, actor_login_id: who.loginId, actor_name: who.name });
   if (toBlacklist) {
     await blacklistInsert(env, { character_name: target.display_name || "Integrante removido", player_id: target.login_id, discord_id: target.discord_id || "", reason: blacklistReason, user_id: target.user_id, created_by: actor.id || null, created_by_name: who.name, created_by_login: who.loginId, photo_path: "", photo_url: "" }).catch((error) => { if (error.status !== 409) throw error; });
